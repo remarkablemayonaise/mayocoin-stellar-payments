@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MayoCoin Wallet Kit Test</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 40px 20px;
+      background: #f5f5f2;
+      color: #252525;
+      font: 16px/1.5 system-ui, sans-serif;
+    }
+    main {
+      max-width: 520px;
+      margin: 40px auto;
+      padding: 28px;
+      background: white;
+      border: 1px solid #e2e2dc;
+      border-radius: 14px;
+    }
+    h1 { margin-top: 0; }
+    button {
+      padding: 12px 18px;
+      border: 0;
+      border-radius: 8px;
+      background: #f2d34f;
+      color: #252525;
+      font-size: 16px;
+      font-weight: 650;
+      cursor: pointer;
+    }
+    button:disabled { opacity: .5; cursor: wait; }
+    button[hidden] { display: none; }
+    #wallet-address {
+      overflow-wrap: anywhere;
+      font-family: ui-monospace, monospace;
+      font-size: 13px;
+    }
+    #wallet-status { min-height: 1.5em; color: #555; }
+    .label { margin-bottom: 4px; font-weight: 650; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>MayoCoin wallet test</h1>
+    <p>Connect a Stellar wallet using the wallet chooser.</p>
+    <p id="wallet-status" role="status">Loading…</p>
+    <button id="connect-wallet" type="button" disabled>Connect wallet</button>
+    <button id="disconnect-wallet" type="button" hidden>Disconnect</button>
+    <p><button id="sign-test" type="button" disabled>Sign test transaction</button></p>
+    <pre id="sign-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+    <p class="label">Wallet address</p>
+    <p id="wallet-address">Not connected</p>
+  </main>
+  <script type="module" src="/wallet-test/kit-demo.bundle.js"></script>
+</body>
+</html>

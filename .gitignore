@@ -1,0 +1,42 @@
+# Environment files and secrets
+.env
+.env.*
+*.env
+
+# Databases and database backups
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+
+# Dependencies
+node_modules/
+
+# Logs and temporary files
+*.log
+npm-debug.log*
+.DS_Store
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.seed
+*.secret
+
+# Local backups and pre-change snapshots
+*.bak
+*.before-*
+
+# Historical snapshots
+*.before-*
+*.pre-*
+
+# Runtime files
+*.log
+*.pid
+
+# Generated temporary files
+.DS_Store

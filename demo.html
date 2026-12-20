@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MayoCoin WalletConnect Test</title>
+<style>
+body{font:16px system-ui,sans-serif;max-width:600px;margin:40px auto;padding:0 20px;color:#222}
+button{padding:12px 18px;margin:8px 8px 8px 0;cursor:pointer}
+#qr{display:block;margin:18px auto}
+#pairing-uri{overflow-wrap:anywhere;font-size:12px;background:#eee;padding:12px}
+#address{overflow-wrap:anywhere}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<h1>MayoCoin Shop</h1>
+<h2>WalletConnect test</h2>
+<p id="status">Initialising wallet connection…</p>
+<button id="connect" disabled>Connect LOBSTR</button>
+<button id="disconnect" hidden>Disconnect</button>
+<div id="pairing" hidden>
+  <h3>Scan with LOBSTR</h3>
+  <canvas id="qr"></canvas>
+  <p>Alternatively, copy this pairing URI and open it on your phone:</p>
+  <p id="pairing-uri"></p>
+  <button id="copy">Copy pairing URI</button>
+</div>
+<h3>Wallet address</h3>
+<p id="address">Not connected</p>
+<hr>
+<h3>Signing test</h3>
+<p>This creates a test transaction for signing only. It is never submitted.</p>
+<button id="sign-test" disabled>Request test signature</button>
+<p id="sign-result"></p>
+<script type="module" src="./demo.bundle.js"></script>
+</body>
+</html>
