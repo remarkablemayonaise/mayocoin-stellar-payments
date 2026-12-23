@@ -61,18 +61,25 @@ async function sendRecoveryOwnerAlert(orderRef, type) {
       status = 'SENDING', attempts = attempts + 1,
       last_error = NULL, updated_at = CURRENT_TIMESTAMP
     WHERE payment_recovery_notifications.status IN ('NOT_SENT', 'FAILED')
+       OR (
+         payment_recovery_notifications.status = 'SENDING'
+         AND datetime(payment_recovery_notifications.updated_at) <= datetime('now', '-5 minutes')
+       )
   `).run(orderRef, type);
   if (claim.changes !== 1) return;
 
   const included = type === 'INCLUDED_FAILURE';
-  const subject = included
+  const synthetic = orderRef.startsWith('SYNTHETIC-TEST-');
+  const subject = `${synthetic ? '[SYNTHETIC TEST] ' : ''}${included
     ? `MayoCoin Shop: Stellar payment failed (${orderRef})`
-    : `MayoCoin Shop: payment still needs reconciliation (${orderRef})`;
+    : `MayoCoin Shop: payment still needs reconciliation (${orderRef})`}`;
 
   const body = [
-    included
-      ? 'Horizon confirms this transaction was included in Stellar but failed.'
-      : 'This payment has remained unresolved for more than 10 minutes.',
+    synthetic
+      ? 'SYNTHETIC TEST ONLY — no customer payment or real transaction is involved.'
+      : included
+        ? 'Horizon confirms this transaction was included in Stellar but failed.'
+        : 'This payment has remained unresolved for more than 10 minutes.',
     '',
     `Order: ${r.order_ref}`,
     `Transaction: ${r.tx_hash || 'Not recorded'}`,
@@ -91,8 +98,8 @@ async function sendRecoveryOwnerAlert(orderRef, type) {
 
   try {
     await smtpTransporter.sendMail({
-      from: OWNER_ALERT_FROM,
-      to: OWNER_ALERT_TO,
+      from: process.env.SMTP_FROM,
+      to: process.env.SMTP_TO,
       subject,
       text: body
     });
@@ -129,8 +136,107 @@ function sweepRecoveryOwnerAlerts() {
   }
 }
 
+
+async function sendFulfilmentRecoveryOwnerAlert(orderRef) {
+  if (!smtpTransporter) return;
+
+  const recovery = db.prepare(`
+    SELECT r.order_ref, r.state, r.last_error, r.created_at,
+           o.status AS order_status, o.payment_status, o.printful_order_id
+    FROM fulfilment_recovery r
+    JOIN orders o ON o.order_ref = r.order_ref
+    WHERE r.order_ref = ?
+  `).get(orderRef);
+
+  if (!recovery || recovery.state !== 'RECONCILIATION_REQUIRED') return;
+
+  const claim = db.prepare(`
+    INSERT INTO fulfilment_recovery_notifications
+      (order_ref, status, attempts)
+    VALUES (?, 'SENDING', 1)
+    ON CONFLICT(order_ref) DO UPDATE SET
+      status = 'SENDING',
+      attempts = fulfilment_recovery_notifications.attempts + 1,
+      last_error = NULL,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE fulfilment_recovery_notifications.status IN ('NOT_SENT', 'FAILED')
+       OR (
+         fulfilment_recovery_notifications.status = 'SENDING'
+         AND datetime(fulfilment_recovery_notifications.updated_at)
+             <= datetime('now', '-5 minutes')
+       )
+  `).run(orderRef);
+
+  if (claim.changes !== 1) return;
+
+  const subject = `ACTION NEEDED: MayoCoin fulfilment reconciliation — ${orderRef}`;
+  const body = [
+    'A MayoCoin shop fulfilment submission could not be confirmed.',
+    '',
+    'The request to our fulfilment partner may have succeeded even though the response was lost or unavailable.',
+    '',
+    `Order reference: ${recovery.order_ref}`,
+    `Order status: ${recovery.order_status}`,
+    `Payment status: ${recovery.payment_status}`,
+    `Recovery state: ${recovery.state}`,
+    `Last error: ${recovery.last_error || 'No error detail recorded'}`,
+    '',
+    'IMPORTANT: Do NOT submit this order again. A duplicate fulfilment draft may be created.',
+    'Use the lookup-only reconciliation procedure to check whether the draft already exists.',
+    'If the lookup cannot confirm it, investigate in the fulfilment dashboard before taking further action.',
+    '',
+    'No automatic resubmission has been attempted.',
+    '',
+    'MayoCoin Shop'
+  ].join('\n');
+
+  try {
+    await smtpTransporter.sendMail({
+      from: process.env.SMTP_FROM,
+      to: process.env.SMTP_TO,
+      subject,
+      text: body
+    });
+
+    db.prepare(`
+      UPDATE fulfilment_recovery_notifications
+      SET status = 'SENT',
+          sent_at = CURRENT_TIMESTAMP,
+          updated_at = CURRENT_TIMESTAMP,
+          last_error = NULL
+      WHERE order_ref = ?
+    `).run(orderRef);
+  } catch (error) {
+    db.prepare(`
+      UPDATE fulfilment_recovery_notifications
+      SET status = 'FAILED',
+          last_error = ?,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE order_ref = ?
+    `).run(String(error.message || error).slice(0, 1000), orderRef);
+
+    console.error('Fulfilment recovery owner email failed:', orderRef, error.message);
+  }
+}
+
+function sweepFulfilmentRecoveryOwnerAlerts() {
+  if (!smtpTransporter) return;
+
+  const rows = db.prepare(`
+    SELECT order_ref
+    FROM fulfilment_recovery
+    WHERE state = 'RECONCILIATION_REQUIRED'
+      AND datetime(created_at) <= datetime('now', '-1 minute')
+  `).all();
+
+  for (const row of rows) {
+    void sendFulfilmentRecoveryOwnerAlert(row.order_ref);
+  }
+}
+
 const STELLAR_RECEIVING_ADDRESS = process.env.STELLAR_RECEIVING_ADDRESS || '';
 const PAYMENTS_ENABLED = process.env.PAYMENTS_ENABLED === 'true';
+const PRINTFUL_ORDER_CREATION_ENABLED = process.env.PRINTFUL_ORDER_CREATION_ENABLED !== 'false';
 const HORIZON_URL = process.env.HORIZON_URL || 'https://horizon.stellar.org';
 
 db.exec(`
@@ -193,6 +299,43 @@ db.exec(`
 
   CREATE INDEX IF NOT EXISTS idx_payment_recovery_events_order
     ON payment_recovery_events(order_ref, id);
+`);
+
+// Printful fulfilment recovery: separate from Stellar payment recovery.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS fulfilment_recovery (
+    order_ref TEXT PRIMARY KEY REFERENCES orders(order_ref),
+    state TEXT NOT NULL DEFAULT 'RECONCILIATION_REQUIRED',
+    printful_order_id TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE TABLE IF NOT EXISTS fulfilment_recovery_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_ref TEXT NOT NULL REFERENCES orders(order_ref),
+    event_type TEXT NOT NULL,
+    details_json TEXT,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_fulfilment_recovery_state
+    ON fulfilment_recovery(state, updated_at);
+
+  CREATE INDEX IF NOT EXISTS idx_fulfilment_recovery_events_order
+    ON fulfilment_recovery_events(order_ref, id);
+`);
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS fulfilment_recovery_notifications (
+    order_ref TEXT PRIMARY KEY REFERENCES orders(order_ref),
+    status TEXT NOT NULL DEFAULT 'NOT_SENT',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    sent_at TEXT,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
 `);
 
 const PRODUCT_IDS = ['509630475', '509629902'];
@@ -262,20 +405,39 @@ async function exchangeRate(base, quote) {
 
 async function printfulRequest(path, options = {}) {
   if (!process.env.PRINTFUL_API_TOKEN) {
-    throw new Error('Printful API token is not configured');
+    const error = new Error('Printful API token is not configured');
+    error.isConfigurationError = true;
+    throw error;
   }
 
-  const response = await fetch(`https://api.printful.com${path}`, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${process.env.PRINTFUL_API_TOKEN}`,
-      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
-      ...options.headers
-    },
-    signal: AbortSignal.timeout(15000)
-  });
+  let response;
+  try {
+    response = await fetch(`https://api.printful.com${path}`, {
+      ...options,
+      headers: {
+        Authorization: `Bearer ${process.env.PRINTFUL_API_TOKEN}`,
+        ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+        ...options.headers
+      },
+      signal: AbortSignal.timeout(15000)
+    });
+  } catch (error) {
+    error.isNetworkError = true;
+    error.printfulPath = path;
+    throw error;
+  }
 
-  const data = await response.json();
+  let data;
+  try {
+    data = await response.json();
+  } catch (cause) {
+    const error = new Error('Printful returned an unreadable response');
+    error.httpStatus = response.status;
+    error.printfulPath = path;
+    error.responseParseError = true;
+    error.cause = cause;
+    throw error;
+  }
 
   if (!response.ok) {
     const detail = [
@@ -285,10 +447,14 @@ async function printfulRequest(path, options = {}) {
       data?.message
     ].find(value => typeof value === 'string' && value.trim());
 
-    throw new Error(
+    const error = new Error(
       `Printful returned HTTP ${response.status}` +
       (detail ? `: ${detail.slice(0, 300)}` : '')
     );
+    error.httpStatus = response.status;
+    error.printfulPath = path;
+    error.printfulResponse = data;
+    throw error;
   }
 
   return data;
@@ -661,6 +827,10 @@ async function createPrintfulDraft(orderRef) {
     throw new Error('Order is not ready for fulfilment or is already being processed');
   }
 
+  let printfulPostAttempted = false;
+  let printfulOrderId = null;
+  let draftSaved = false;
+
   try {
     const recipient = JSON.parse(order.recipient_json);
     const estimate = JSON.parse(order.estimate_json);
@@ -677,6 +847,10 @@ async function createPrintfulDraft(orderRef) {
 
     let result;
     try {
+      // From this point onward, a timeout or lost response may still mean
+      // that the fulfilment provider created the draft.
+      printfulPostAttempted = true;
+
       const created = await printfulRequest('/orders', {
         method: 'POST',
         body: JSON.stringify(body)
@@ -690,6 +864,8 @@ async function createPrintfulDraft(orderRef) {
     }
     if (!result || !result.id) throw new Error('Unexpected Printful order response');
 
+    printfulOrderId = String(result.id);
+
     const expected = Number(estimate.fulfilment && estimate.fulfilment.total);
     const actual = Number(result.costs && result.costs.total);
     const sameCurrency = !result.costs || !result.costs.currency ||
@@ -701,7 +877,29 @@ async function createPrintfulDraft(orderRef) {
       UPDATE orders
       SET printful_order_id = ?, status = 'fulfilment_draft', updated_at = CURRENT_TIMESTAMP
       WHERE order_ref = ?
-    `).run(String(result.id), orderRef);
+    `).run(printfulOrderId, orderRef);
+
+    draftSaved = true;
+
+    // Resolve any earlier reconciliation record once the draft ID is safely
+    // stored against the order.
+    const resolvedRecovery = db.prepare(`
+      UPDATE fulfilment_recovery
+      SET state = 'RESOLVED',
+          printful_order_id = ?,
+          last_error = NULL,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE order_ref = ?
+        AND state = 'RECONCILIATION_REQUIRED'
+    `).run(printfulOrderId, orderRef);
+
+    if (resolvedRecovery.changes > 0) {
+      db.prepare(`
+        INSERT INTO fulfilment_recovery_events (
+          order_ref, event_type, details_json
+        ) VALUES (?, 'PRINTFUL_DRAFT_RECORDED', ?)
+      `).run(orderRef, JSON.stringify({ printful_order_id: printfulOrderId }));
+    }
 
     // Notify the shop owner. Email failure must never undo a created draft.
     if (smtpTransporter && process.env.SMTP_FROM && process.env.SMTP_TO) {
@@ -791,12 +989,150 @@ async function createPrintfulDraft(orderRef) {
       cost_ok: costOk
     };
   } catch (error) {
-    db.prepare(`
-      UPDATE orders SET status = 'paid', updated_at = CURRENT_TIMESTAMP
-      WHERE order_ref = ? AND status = 'fulfilment_pending'
-    `).run(orderRef);
+    const errorMessage = String(error && error.message || error).slice(0, 1000);
+
+    if (draftSaved) {
+      // The draft ID is already safely stored. Never undo that state because
+      // of a later, unrelated error.
+      console.error(
+        'Fulfilment draft was saved, but a later step failed for',
+        orderRef,
+        errorMessage
+      );
+    } else if (printfulPostAttempted) {
+      // The POST may have succeeded even if its response or subsequent
+      // database work failed. Do not make the order eligible for another POST.
+      try {
+        db.prepare(`
+          INSERT INTO fulfilment_recovery (
+            order_ref, state, printful_order_id, last_error, updated_at
+          ) VALUES (?, 'RECONCILIATION_REQUIRED', ?, ?, CURRENT_TIMESTAMP)
+          ON CONFLICT(order_ref) DO UPDATE SET
+            state = 'RECONCILIATION_REQUIRED',
+            printful_order_id = COALESCE(
+              excluded.printful_order_id,
+              fulfilment_recovery.printful_order_id
+            ),
+            last_error = excluded.last_error,
+            updated_at = CURRENT_TIMESTAMP
+        `).run(orderRef, printfulOrderId, errorMessage);
+
+        db.prepare(`
+          INSERT INTO fulfilment_recovery_events (
+            order_ref, event_type, details_json
+          ) VALUES (?, 'PRINTFUL_SUBMISSION_UNCERTAIN', ?)
+        `).run(orderRef, JSON.stringify({
+          printful_order_id: printfulOrderId,
+          post_attempted: true,
+          error: errorMessage
+        }));
+
+        void sendFulfilmentRecoveryOwnerAlert(orderRef);
+
+        console.error(
+          'ACTION REQUIRED: Printful submission needs reconciliation for',
+          orderRef,
+          'No automatic resubmission will be attempted.'
+        );
+      } catch (recoveryError) {
+        console.error(
+          'CRITICAL: Could not record fulfilment recovery for',
+          orderRef,
+          recoveryError.message
+        );
+      }
+    } else {
+      // Validation or preparation failed before any external submission.
+      db.prepare(`
+        UPDATE orders SET status = 'paid', updated_at = CURRENT_TIMESTAMP
+        WHERE order_ref = ? AND status = 'fulfilment_pending'
+      `).run(orderRef);
+    }
+
     throw error;
   }
+}
+
+
+async function reconcilePrintfulDraft(orderRef) {
+  const order = db.prepare(`
+    SELECT order_ref, status, payment_status, printful_order_id
+    FROM orders WHERE order_ref = ?
+  `).get(orderRef);
+
+  if (!order) throw new Error('Order not found');
+  if (order.payment_status !== 'paid') throw new Error('Order has not been paid');
+  if (order.printful_order_id) {
+    throw new Error('Printful draft ID is already recorded; no lookup needed');
+  }
+  if (order.status !== 'fulfilment_pending') {
+    throw new Error('Order is not awaiting fulfilment reconciliation');
+  }
+
+  const recovery = db.prepare(`
+    SELECT state FROM fulfilment_recovery WHERE order_ref = ?
+  `).get(orderRef);
+
+  if (!recovery || recovery.state !== 'RECONCILIATION_REQUIRED') {
+    throw new Error('No outstanding fulfilment reconciliation record exists');
+  }
+
+  // LOOKUP ONLY: this function must never submit a Printful POST.
+  const response = await printfulRequest(
+    '/orders/@' + encodeURIComponent(orderRef)
+  );
+  const result = response && response.result;
+
+  if (!result || !result.id) {
+    throw new Error('Printful lookup did not return an order ID');
+  }
+  if (String(result.external_id || '') !== orderRef) {
+    throw new Error('Printful order external_id does not match this order');
+  }
+
+  const printfulOrderId = String(result.id);
+
+  const saved = db.prepare(`
+    UPDATE orders
+    SET printful_order_id = ?,
+        status = 'fulfilment_draft',
+        updated_at = CURRENT_TIMESTAMP
+    WHERE order_ref = ?
+      AND status = 'fulfilment_pending'
+      AND payment_status = 'paid'
+      AND printful_order_id IS NULL
+  `).run(printfulOrderId, orderRef);
+
+  if (saved.changes !== 1) {
+    throw new Error('Order changed during reconciliation; database was not updated');
+  }
+
+  db.prepare(`
+    UPDATE fulfilment_recovery
+    SET state = 'RESOLVED',
+        printful_order_id = ?,
+        last_error = NULL,
+        updated_at = CURRENT_TIMESTAMP
+    WHERE order_ref = ?
+      AND state = 'RECONCILIATION_REQUIRED'
+  `).run(printfulOrderId, orderRef);
+
+  db.prepare(`
+    INSERT INTO fulfilment_recovery_events (
+      order_ref, event_type, details_json
+    ) VALUES (?, 'PRINTFUL_DRAFT_RECONCILED', ?)
+  `).run(orderRef, JSON.stringify({
+    printful_order_id: printfulOrderId,
+    printful_status: result.status || null,
+    lookup_only: true
+  }));
+
+  return {
+    printful_order_id: printfulOrderId,
+    printful_status: result.status || null,
+    reconciled: true,
+    lookup_only: true
+  };
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1329,10 +1665,11 @@ if (req.url === '/api/orders/draft' && req.method === 'POST') {
   const verifyMatch = req.url.split('?')[0].match(/^\/api\/orders\/([a-f0-9]{32})\/verify$/i);
   if (verifyMatch && req.method === 'POST') {
     const ref = verifyMatch[1].toLowerCase();
+    let txHash = '';
 
     try {
       const body = await readJson(req);
-      const txHash = String(body.tx_hash || '').toLowerCase();
+      txHash = String(body.tx_hash || '').toLowerCase();
 
       if (!/^[a-f0-9]{64}$/.test(txHash)) {
         res.writeHead(400);
@@ -1625,9 +1962,40 @@ if (req.url === '/api/orders/draft' && req.method === 'POST') {
         return;
       }
 
-      createPrintfulDraft(ref)
-        .then(r => console.log('Printful draft created for', ref, r.printful_order_id, 'cost_ok=' + r.cost_ok))
-        .catch(e => console.error('Printful draft FAILED for', ref + ':', e.message));
+      // Resolve any earlier uncertain recovery after payment is verified.
+      const recovery = db.prepare(`
+        UPDATE payment_recovery
+        SET classification = 'SUCCESS',
+            severity = 'INFO',
+            state = 'RESOLVED',
+            submission_status = 'INCLUDED',
+            horizon_status = 'included_success',
+            resolution = 'Payment independently verified by Horizon',
+            last_error = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE order_ref = ? AND tx_hash = ?
+          AND state IN ('RECONCILIATION_REQUIRED', 'PENDING')
+      `).run(ref, txHash);
+
+      if (recovery.changes === 1) {
+        db.prepare(`
+          INSERT INTO payment_recovery_events (
+            order_ref, tx_hash, event_type, classification,
+            severity, details_json
+          ) VALUES (?, ?, 'PAYMENT_CONFIRMED', 'SUCCESS', 'INFO', ?)
+        `).run(ref, txHash, JSON.stringify({
+          source: 'horizon_payment_verification',
+          resolution: 'Payment independently verified and order marked paid'
+        }));
+      }
+
+      if (PRINTFUL_ORDER_CREATION_ENABLED) {
+        createPrintfulDraft(ref)
+          .then(r => console.log('Printful draft created for', ref, r.printful_order_id, 'cost_ok=' + r.cost_ok))
+          .catch(e => console.error('Printful draft FAILED for', ref + ':', e.message));
+      } else {
+        console.log('Test mode: Printful order creation disabled for', ref);
+      }
 
       res.writeHead(200);
       res.end(JSON.stringify({ verified: true, status: 'paid' }));
@@ -1637,6 +2005,69 @@ if (req.url === '/api/orders/draft' && req.method === 'POST') {
         res.end(JSON.stringify({ error: 'This transaction has already been used for another order' }));
         return;
       }
+      const horizonLookupFailure =
+        /Horizon (transaction|operations) lookup failed: HTTP \d+/.test(error.message || '') ||
+        ['TimeoutError', 'AbortError', 'TypeError'].includes(error.name) ||
+        /ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed/i.test(error.message || '');
+
+      if (horizonLookupFailure) {
+        const details = JSON.stringify({
+          source: 'horizon_payment_verification',
+          horizon_status: 'unavailable',
+          error: error.message || error.name,
+          meaning: 'Horizon lookup failed; payment outcome remains uncertain'
+        });
+
+        try {
+          db.prepare(`
+            INSERT INTO payment_recovery (
+              order_ref, tx_hash, classification, severity, state,
+              submission_status, horizon_status, last_error, updated_at
+            ) VALUES (?, ?, 'UNKNOWN', 'REVIEW', 'RECONCILIATION_REQUIRED',
+                      'LOOKUP_PENDING', 'unavailable', ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(order_ref) DO UPDATE SET
+              tx_hash = excluded.tx_hash,
+              classification = CASE
+                WHEN payment_recovery.state IN ('INCLUDED_FAILURE', 'RESOLVED')
+                THEN payment_recovery.classification ELSE 'UNKNOWN' END,
+              severity = CASE
+                WHEN payment_recovery.state IN ('INCLUDED_FAILURE', 'RESOLVED')
+                THEN payment_recovery.severity ELSE 'REVIEW' END,
+              state = CASE
+                WHEN payment_recovery.state IN ('INCLUDED_FAILURE', 'RESOLVED')
+                THEN payment_recovery.state ELSE 'RECONCILIATION_REQUIRED' END,
+              submission_status = CASE
+                WHEN payment_recovery.state IN ('INCLUDED_FAILURE', 'RESOLVED')
+                THEN payment_recovery.submission_status ELSE 'LOOKUP_PENDING' END,
+              horizon_status = CASE
+                WHEN payment_recovery.state IN ('INCLUDED_FAILURE', 'RESOLVED')
+                THEN payment_recovery.horizon_status ELSE 'unavailable' END,
+              last_error = CASE
+                WHEN payment_recovery.state IN ('INCLUDED_FAILURE', 'RESOLVED')
+                THEN payment_recovery.last_error ELSE excluded.last_error END,
+              updated_at = CURRENT_TIMESTAMP
+          `).run(ref, txHash, error.message || error.name);
+
+          db.prepare(`
+            INSERT INTO payment_recovery_events (
+              order_ref, tx_hash, event_type, classification,
+              severity, details_json
+            ) VALUES (?, ?, 'HORIZON_LOOKUP_UNAVAILABLE', 'UNKNOWN', 'REVIEW', ?)
+          `).run(ref, txHash, details);
+        } catch (recoveryError) {
+          console.error('Could not record Horizon lookup recovery:', recoveryError.message);
+        }
+
+        console.error('Payment verification requires reconciliation:', error.message);
+        res.writeHead(502);
+        res.end(JSON.stringify({
+          error: 'We could not confirm the payment with Stellar. Do not pay again. Please try verification again later.',
+          recovery_state: 'RECONCILIATION_REQUIRED',
+          retry_allowed: false
+        }));
+        return;
+      }
+
       console.error('Payment verification failed:', error.message);
       res.writeHead(502);
       res.end(JSON.stringify({ error: 'Unable to verify the payment with the Stellar network right now' }));
@@ -1668,20 +2099,37 @@ if (req.url === '/api/orders/draft' && req.method === 'POST') {
   res.end(JSON.stringify({ error: 'Not found' }));
 });
 
-if (process.argv[2] === '--create-draft') {
+if (['--create-draft', '--reconcile-draft'].includes(process.argv[2])) {
+  if (process.env.MANUAL_FULFILMENT_ENABLED !== 'true') {
+    console.error('Manual fulfilment is disabled. Set MANUAL_FULFILMENT_ENABLED=true explicitly to proceed.');
+    process.exit(3);
+  }
+
+  const mode = process.argv[2];
   const ref = String(process.argv[3] || '');
   if (!/^[a-f0-9]{32}$/.test(ref)) {
-    console.error('Usage: node server.js --create-draft <32-character order reference>');
+    console.error(`Usage: node server.js ${mode} <32-character order reference>`);
     process.exit(2);
   }
-  createPrintfulDraft(ref)
+
+  const action = mode === '--reconcile-draft'
+    ? reconcilePrintfulDraft
+    : createPrintfulDraft;
+
+  action(ref)
     .then(result => { console.log(JSON.stringify(result, null, 2)); process.exit(0); })
-    .catch(error => { console.error('Draft failed:', error.message); process.exit(1); });
+    .catch(error => { console.error('Fulfilment action failed:', error.message); process.exit(1); });
 } else {
   server.listen(Number(process.env.PORT) || 3200, '127.0.0.1', () => {
     console.log(`MayoCoin shop backend listening on 127.0.0.1:${Number(process.env.PORT) || 3200}`);
     sweepRecoveryOwnerAlerts();
     const recoveryAlertTimer = setInterval(sweepRecoveryOwnerAlerts, 60 * 1000);
     recoveryAlertTimer.unref();
+
+    sweepFulfilmentRecoveryOwnerAlerts();
+    const fulfilmentAlertTimer = setInterval(
+      sweepFulfilmentRecoveryOwnerAlerts, 60 * 1000
+    );
+    fulfilmentAlertTimer.unref();
   });
 }

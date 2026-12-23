@@ -1,6 +1,13 @@
+import './wallet-polyfills.js';
 import { StellarWalletsKit, Networks, KitEventType } from '@creit.tech/stellar-wallets-kit';
 import { VarialModule } from '@creit.tech/stellar-wallets-kit/modules/varial';
+import { HotWalletModule } from '@creit.tech/stellar-wallets-kit/modules/hotwallet';
+import { xBullModule } from '@creit.tech/stellar-wallets-kit/modules/xbull';
 import { AlbedoModule } from '@creit.tech/stellar-wallets-kit/modules/albedo';
+import { HanaModule } from '@creit.tech/stellar-wallets-kit/modules/hana';
+import { RabetModule } from '@creit.tech/stellar-wallets-kit/modules/rabet';
+import { LobstrModule } from '@creit.tech/stellar-wallets-kit/modules/lobstr';
+import { LedgerModule } from '@creit.tech/stellar-wallets-kit/modules/ledger';
 import { WalletConnectModule, WalletConnectTargetChain } from '@creit.tech/stellar-wallets-kit/modules/wallet-connect';
 import { Asset, BASE_FEE, Horizon, Memo, Operation, TransactionBuilder } from '@stellar/stellar-sdk';
 
@@ -9,6 +16,7 @@ const params = new URLSearchParams(location.search);
 const ref = params.get('ref') || '';
 const testMode = params.get('test') === '1';
 const isWalletPreview = params.get('preview') === 'wallet';
+const isSigningPreview = params.get('preview') === 'signing';
 const $ = id => document.getElementById(id);
 const networkPassphrase = testMode ? Networks.TESTNET : Networks.PUBLIC;
 const horizonUrl = testMode
@@ -97,7 +105,7 @@ function refresh() {
   $('pay').disabled =
     isWalletPreview || orderAlreadyPaid || busy || paymentVerified || savingDetails ||
     !detailsSaved || !connectedAddress || walletCheckState !== 'ready' ||
-    !selected || selected.disabled;
+    (!isSigningPreview && (!selected || selected.disabled));
 
   $('retry-verification').disabled = busy;
 }
@@ -490,9 +498,64 @@ async function verifySubmittedTransaction() {
   }
 }
 
+async function signTestnetPreview() {
+  if (busy) return;
+  busy = true;
+  refresh();
+
+  try {
+    if (!testMode || networkPassphrase !== Networks.TESTNET) {
+      throw new Error('Signing preview is restricted to Stellar Testnet.');
+    }
+    if (!connectedAddress) throw new Error('Connect your Testnet wallet first.');
+    if (walletCheckState !== 'ready') {
+      throw new Error('Wait for the wallet balance check to finish.');
+    }
+
+    say('Preparing a harmless Testnet signing check…');
+    const account = await horizon.loadAccount(connectedAddress);
+    const tx = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: Networks.TESTNET
+    })
+      .addOperation(Operation.manageData({
+        name: 'MayoCoin signing test',
+        value: 'TESTNET ONLY - NOT SUBMITTED',
+        source: connectedAddress
+      }))
+      .addMemo(Memo.text('MayoCoin signing test'))
+      .setTimeout(300)
+      .build();
+
+    say('Approve the Testnet signing request in your wallet…');
+    const signed = await StellarWalletsKit.signTransaction(tx.toXDR(), {
+      networkPassphrase: Networks.TESTNET
+    });
+    if (!signed || !signed.signedTxXdr) {
+      throw new Error('The wallet did not return a signed transaction.');
+    }
+
+    const parsed = TransactionBuilder.fromXDR(signed.signedTxXdr, Networks.TESTNET);
+    if (!parsed.signatures || parsed.signatures.length === 0) {
+      throw new Error('The returned transaction contains no signature.');
+    }
+
+    say('Testnet signing succeeded. The signed transaction was parsed locally and discarded. It was NOT submitted; no funds moved.', 'ok');
+  } catch (error) {
+    say(error.message || 'Testnet signing check failed.', 'error');
+  } finally {
+    busy = false;
+    refresh();
+  }
+}
+
 async function pay() {
   if (isWalletPreview) {
     say('Wallet preview only: payments are disabled.', 'note');
+    return;
+  }
+  if (isSigningPreview) {
+    await signTestnetPreview();
     return;
   }
   if (pendingTxHash) {
@@ -553,15 +616,17 @@ async function pay() {
       networkPassphrase
     );
 
-    if (testMode) {
-      say('TEST MODE: Testnet transaction signed and network-checked, but NOT submitted. No money moved.', 'ok');
-      return;
+    const txHash = Array.from(
+      signedTransaction.hash(),
+      byte => byte.toString(16).padStart(2, '0')
+    ).join('');
+
+    if (!/^[0-9a-f]{64}$/.test(txHash)) {
+      throw new Error('Could not calculate a valid transaction hash.');
     }
 
-    const txHash = signedTransaction.hash().toString('hex').toLowerCase();
-
     say('Registering your signed payment securely…');
-    await post('/expected-hash', { tx_hash: txHash });
+    await post('/expected-hash', { tx_hash: txHash, signed_xdr: signed.signedTxXdr });
 
     // Keep the hash locally before submission so a lost Horizon response
     // cannot make the customer lose the ability to check the payment.
@@ -618,13 +683,27 @@ const walletConnect = new WalletConnectModule({
     url: 'https://shop.mayocoin.eu.org',
     icons: []
   },
-  allowedChains: [WalletConnectTargetChain.PUBLIC]
+  allowedChains: [
+    testMode
+      ? WalletConnectTargetChain.TESTNET
+      : WalletConnectTargetChain.PUBLIC
+  ]
 });
 
+const walletModules = [
+  new LobstrModule(),
+  new AlbedoModule(),
+  new HotWalletModule(),
+  new xBullModule(),
+  new LedgerModule(),
+  new VarialModule(),
+  new HanaModule(),
+  new RabetModule(),
+  walletConnect
+];
+
 StellarWalletsKit.init({
-  modules: testMode
-    ? [new AlbedoModule()]
-    : [new AlbedoModule(), new VarialModule(), walletConnect],
+  modules: walletModules,
   network: networkPassphrase
 });
 
@@ -712,7 +791,7 @@ async function waitForWalletConnect() {
 }
 
 async function start() {
-  if (isWalletPreview) {
+  if (isWalletPreview || isSigningPreview) {
     $('production-note').hidden = true;
     if (!testMode) {
       $('load-status').textContent = 'Wallet preview is available only on Stellar Testnet. Add ?test=1 to the URL.';
@@ -724,15 +803,16 @@ async function start() {
     $('details-section').hidden = true;
     $('payment-confirmation').hidden = true;
     $('preview-notice').hidden = false;
-    $('preview-notice').textContent =
-      'TESTNET WALLET PREVIEW — NO ORDER / NO PAYMENT. This uses a sample settlement of 23.91 USDC. No order is created and payment is permanently disabled.';
+    $('preview-notice').textContent = isSigningPreview
+      ? 'TESTNET SIGNING PREVIEW — NO ORDER / NO PAYMENT / NO SUBMISSION. The wallet will sign a harmless Testnet data transaction; it will not be submitted.'
+      : 'TESTNET WALLET PREVIEW — NO ORDER / NO PAYMENT. This uses a sample settlement of 23.91 USDC. No order is created and payment is permanently disabled.';
     $('items').textContent = 'Sample wallet-balance check. No products or order are involved.';
     $('total').textContent = 'Sample settlement amount: 23.91 USDC';
-    $('pay').textContent = 'Payment disabled in preview';
+    $('pay').textContent = isSigningPreview ? 'Sign Testnet transaction' : 'Payment disabled in preview';
     $('order').hidden = false;
     $('payment-section').hidden = false;
     $('load-status').hidden = true;
-    say('Connect a Stellar Testnet wallet to check its balances and trustlines.', 'note');
+    say(isSigningPreview ? 'Connect a Stellar Testnet wallet, check its balances, then use the signing-test button.' : 'Connect a Stellar Testnet wallet to check its balances and trustlines.', 'note');
     refresh();
     return;
   }
@@ -771,7 +851,7 @@ async function start() {
     );
     return;
   }
-  if (testMode) say('TEST MODE: payments will be signed but not submitted.', 'ok');
+  if (testMode) say('TESTNET MODE: payments are submitted to Stellar Testnet only. No mainnet funds are involved.', 'ok');
   await waitForWalletConnect();
   refresh();
 }
